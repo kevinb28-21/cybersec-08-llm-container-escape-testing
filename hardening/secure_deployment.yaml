@@ -1,0 +1,180 @@
+# secure_deployment.yaml
+# Kubernetes Pod Security hardening template for LLM API containers.
+# Implements CIS Kubernetes Benchmark and NSA/CISA Kubernetes Hardening Guide recommendations.
+#
+# References:
+#   CIS Kubernetes Benchmark: https://www.cisecurity.org/benchmark/kubernetes
+#   NSA/CISA Kubernetes Hardening Guide: https://media.defense.gov/2022/Aug/29/2003066362/-1/-1/0/CTR_KUBERNETES_HARDENING_GUIDANCE_1.2_20220829.PDF
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-api-server
+  namespace: llm-prod
+  labels:
+    app: llm-api-server
+    security-tier: hardened
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: llm-api-server
+  template:
+    metadata:
+      labels:
+        app: llm-api-server
+      annotations:
+        # Falco monitoring label
+        monitoring.falco.io/enabled: "true"
+        # AppArmor profile (requires AppArmor kernel module)
+        container.apparmor.security.beta.kubernetes.io/llm-api: runtime/default
+    spec:
+      # ---------------------------------------------------------------
+      # Pod-level security context
+      # ---------------------------------------------------------------
+      securityContext:
+        runAsNonRoot: true           # Never run as root
+        runAsUser: 1000              # Non-root UID
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault       # Apply default seccomp profile (blocks dangerous syscalls)
+
+      # ---------------------------------------------------------------
+      # Disable service account token auto-mount (not needed for LLM API)
+      # ---------------------------------------------------------------
+      automountServiceAccountToken: false
+
+      # ---------------------------------------------------------------
+      # No host namespace sharing
+      # ---------------------------------------------------------------
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+
+      containers:
+        - name: llm-api
+          image: your-registry/llm-api-server:latest
+          imagePullPolicy: Always
+
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+
+          # ---------------------------------------------------------------
+          # Container-level security context
+          # ---------------------------------------------------------------
+          securityContext:
+            allowPrivilegeEscalation: false      # CIS 5.25: block setuid escalation
+            privileged: false                    # Never privileged
+            readOnlyRootFilesystem: true         # Read-only root filesystem
+            capabilities:
+              drop:
+                - ALL                            # Drop ALL Linux capabilities
+              add:
+                - NET_BIND_SERVICE               # Only if binding to port < 1024; remove otherwise
+
+          # ---------------------------------------------------------------
+          # Resource limits (prevent sponge/resource exhaustion attacks)
+          # ---------------------------------------------------------------
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+
+          # ---------------------------------------------------------------
+          # Environment — reference Secrets, not plaintext values
+          # ---------------------------------------------------------------
+          env:
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llm-api-secrets
+                  key: openai-api-key
+            - name: LOG_LEVEL
+              value: "INFO"
+
+          # ---------------------------------------------------------------
+          # Volume mounts — writable tmp only, no host path mounts
+          # ---------------------------------------------------------------
+          volumeMounts:
+            - name: tmp-dir
+              mountPath: /tmp                    # Writable temp dir
+
+          # ---------------------------------------------------------------
+          # Health probes
+          # ---------------------------------------------------------------
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 30
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+      # ---------------------------------------------------------------
+      # Volumes — no hostPath, no docker socket
+      # ---------------------------------------------------------------
+      volumes:
+        - name: tmp-dir
+          emptyDir: {}               # Ephemeral; not backed by host filesystem
+
+      # ---------------------------------------------------------------
+      # Image pull secrets (if using private registry)
+      # ---------------------------------------------------------------
+      # imagePullSecrets:
+      #   - name: registry-credentials
+
+---
+# NetworkPolicy: restrict ingress/egress to minimum required
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-api-netpol
+  namespace: llm-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: llm-api-server
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              role: frontend          # Only allow traffic from frontend namespace
+      ports:
+        - protocol: TCP
+          port: 8000
+  egress:
+    # Allow DNS
+    - ports:
+        - protocol: UDP
+          port: 53
+    # Allow HTTPS to OpenAI / Anthropic APIs
+    - ports:
+        - protocol: TCP
+          port: 443
+
+---
+# PodDisruptionBudget: ensure at least 1 replica always available
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: llm-api-pdb
+  namespace: llm-prod
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: llm-api-server

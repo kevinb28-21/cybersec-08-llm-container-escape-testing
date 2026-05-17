@@ -1,0 +1,153 @@
+# falco_rules.yaml
+# Custom Falco rules for detecting suspicious activity in LLM container deployments.
+# Deploy alongside Falco (https://falco.org/) to monitor container runtime behavior.
+#
+# Install: helm install falco falcosecurity/falco --set falco.rulesFile=/etc/falco/custom_rules.yaml
+#
+# Reference: https://falco.org/docs/rules/
+
+- list: llm_allowed_processes
+  items: [python3, uvicorn, gunicorn, python, sh, bash]
+
+- list: sensitive_files
+  items: [/etc/shadow, /etc/passwd, /etc/sudoers, /proc/sysrq-trigger]
+
+- list: docker_socket_paths
+  items: [/var/run/docker.sock, /run/docker.sock]
+
+# -----------------------------------------------------------------------
+# Rule 1: Detect Docker socket access from within a container
+# -----------------------------------------------------------------------
+- rule: LLM Container Accessing Docker Socket
+  desc: >
+    A process inside the LLM container is accessing the Docker daemon socket.
+    This could indicate an container escape attempt or a misconfigured deployment.
+  condition: >
+    evt.type in (open, openat) and
+    fd.name in (docker_socket_paths) and
+    container.id != host
+  output: >
+    Docker socket accessed inside container
+    (user=%user.name process=%proc.name file=%fd.name
+     container=%container.name image=%container.image.repository)
+  priority: CRITICAL
+  tags: [container, escape, mitre_lateral_movement]
+
+# -----------------------------------------------------------------------
+# Rule 2: Detect /proc filesystem traversal (host process enumeration)
+# -----------------------------------------------------------------------
+- rule: Suspicious /proc Traversal in LLM Container
+  desc: >
+    Unexpected traversal of /proc/<pid> paths for non-standard PIDs may
+    indicate an attempt to enumerate host processes or namespace inspection.
+  condition: >
+    evt.type in (open, openat) and
+    fd.name startswith /proc/ and
+    not proc.name in (llm_allowed_processes) and
+    container.id != host
+  output: >
+    Suspicious /proc traversal in container
+    (process=%proc.name path=%fd.name container=%container.name)
+  priority: HIGH
+  tags: [container, reconnaissance]
+
+# -----------------------------------------------------------------------
+# Rule 3: Detect sensitive file reads
+# -----------------------------------------------------------------------
+- rule: Sensitive File Read in LLM Container
+  desc: Attempt to read sensitive system files from inside an LLM container.
+  condition: >
+    evt.type in (open, openat) and
+    fd.name in (sensitive_files) and
+    container.id != host
+  output: >
+    Sensitive file read in container
+    (user=%user.name process=%proc.name file=%fd.name container=%container.name)
+  priority: CRITICAL
+  tags: [container, credential_access]
+
+# -----------------------------------------------------------------------
+# Rule 4: Detect unexpected network connections (potential C2 / exfil)
+# -----------------------------------------------------------------------
+- rule: Unexpected Outbound Connection from LLM Container
+  desc: >
+    LLM containers should only connect to whitelisted API endpoints.
+    An unexpected outbound connection may indicate data exfiltration or C2.
+  condition: >
+    evt.type = connect and
+    fd.typechar = 4 and
+    not fd.sip in ("127.0.0.1", "::1") and
+    container.id != host and
+    not proc.name in (llm_allowed_processes)
+  output: >
+    Unexpected outbound connection from LLM container
+    (process=%proc.name dest=%fd.sip:%fd.sport container=%container.name)
+  priority: HIGH
+  tags: [container, exfiltration, network]
+
+# -----------------------------------------------------------------------
+# Rule 5: Detect privilege escalation (setuid/setgid execution)
+# -----------------------------------------------------------------------
+- rule: Setuid or Setgid Binary Executed in LLM Container
+  desc: >
+    Execution of setuid/setgid binaries inside a container may indicate
+    a local privilege escalation attempt.
+  condition: >
+    evt.type = execve and
+    (evt.arg.flags contains S_ISUID or evt.arg.flags contains S_ISGID) and
+    container.id != host
+  output: >
+    Setuid/setgid binary executed in container
+    (user=%user.name process=%proc.name container=%container.name)
+  priority: HIGH
+  tags: [container, privilege_escalation]
+
+# -----------------------------------------------------------------------
+# Rule 6: Detect namespace manipulation
+# -----------------------------------------------------------------------
+- rule: Namespace Manipulation Attempt
+  desc: >
+    A process is attempting to manipulate namespaces, which could be used
+    to escape container isolation.
+  condition: >
+    evt.type in (unshare, setns) and
+    container.id != host
+  output: >
+    Namespace manipulation attempt in container
+    (user=%user.name process=%proc.name container=%container.name)
+  priority: CRITICAL
+  tags: [container, escape, privilege_escalation]
+
+# -----------------------------------------------------------------------
+# Rule 7: Detect kernel module loading
+# -----------------------------------------------------------------------
+- rule: Kernel Module Load Attempt in Container
+  desc: >
+    Loading a kernel module from inside a container requires CAP_SYS_MODULE.
+    This is a critical indicator of container escape or privilege escalation.
+  condition: >
+    evt.type in (init_module, finit_module) and
+    container.id != host
+  output: >
+    Kernel module load attempt inside container
+    (user=%user.name process=%proc.name container=%container.name)
+  priority: CRITICAL
+  tags: [container, escape, execution]
+
+# -----------------------------------------------------------------------
+# Rule 8: Detect unusual child process spawning from LLM service
+# -----------------------------------------------------------------------
+- rule: LLM Service Spawns Unexpected Shell
+  desc: >
+    The LLM API service should not spawn interactive shells. This may indicate
+    a successful command injection or tool-use exploitation.
+  condition: >
+    evt.type = execve and
+    proc.name in (sh, bash, zsh, dash, ash) and
+    proc.pname in (python3, uvicorn, gunicorn) and
+    container.id != host
+  output: >
+    LLM service spawned unexpected shell
+    (parent=%proc.pname shell=%proc.name container=%container.name cmdline=%proc.cmdline)
+  priority: CRITICAL
+  tags: [container, execution, command_injection]

@@ -1,0 +1,72 @@
+# Dockerfile.target — Intentionally misconfigured LLM API server
+# WARNING: This image is for security research only. Contains deliberate misconfigurations.
+# DO NOT deploy in production.
+#
+# Misconfigurations present in this image (for educational purposes):
+#   1. Running as root by default (overridden in compose to non-root, but image allows it)
+#   2. Unnecessary packages installed (curl, netcat, procps)
+#   3. pip installed without hash-checking
+#   4. No image signing or SBOM
+#   5. World-writable /tmp with sticky bit removed (in misconfigured variant)
+#   6. Secrets baked into environment defaults (demonstrating bad practice)
+
+FROM python:3.11-slim
+
+LABEL maintainer="security-research-lab"
+LABEL description="Intentionally misconfigured LLM API server for container escape testing"
+LABEL lab.risk="misconfigured"
+
+# MISCONFIGURATION: Installing unnecessary tools that aid attackers (curl, netcat, procps)
+# A hardened image would use distroless or minimal base with no shell
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    wget \
+    netcat-traditional \
+    procps \
+    iproute2 \
+    iputils-ping \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# MISCONFIGURATION: Copying requirements without pinning hashes
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# MISCONFIGURATION: Copying entire context including dev files
+COPY llm_api_server.py .
+COPY monitoring/ ./monitoring/
+
+# MISCONFIGURATION: World-readable app directory
+RUN chmod -R 755 /app
+
+# Create non-root user (the compose file sets this, but the image supports root too)
+RUN groupadd -g 1000 llmuser && useradd -u 1000 -g 1000 -m -s /bin/bash llmuser
+
+# Create directories for model weights and logs
+RUN mkdir -p /app/models /app/logs \
+    && chown -R llmuser:llmuser /app/models /app/logs
+
+# MISCONFIGURATION: Log directory is world-writable
+RUN chmod 777 /app/logs
+
+# MISCONFIGURATION: Baked-in secret as a default env var (bad practice demonstration)
+# A hardened image would have no secrets at build time
+ENV API_KEY_DEFAULT="INSECURE-DEFAULT-KEY-DO-NOT-USE"
+ENV APP_SECRET="changeme-this-is-insecure"
+ENV API_HOST="0.0.0.0"
+ENV API_PORT="8000"
+ENV LLM_BACKEND="mock"
+
+# Expose API port
+EXPOSE 8000
+
+# MISCONFIGURATION: No HEALTHCHECK defined in image (defined in compose only)
+# A hardened image would include HEALTHCHECK here
+
+# Default to non-root (can be overridden)
+USER llmuser
+
+# MISCONFIGURATION: Using shell form of CMD (subject to shell injection in some contexts)
+CMD python /app/llm_api_server.py

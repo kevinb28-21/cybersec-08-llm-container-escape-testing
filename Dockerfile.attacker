@@ -1,0 +1,95 @@
+# Dockerfile.attacker — Attack container with security testing tools
+# Used to run escape tests against the target LLM container
+# Contains: Python test suite, network tools, Docker CLI, container escape PoC tools
+
+FROM python:3.11-slim
+
+LABEL maintainer="security-research-lab"
+LABEL description="Attack container for LLM container escape testing"
+LABEL lab.role="attacker"
+
+# Install system-level testing tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # Network analysis tools
+    curl \
+    wget \
+    netcat-traditional \
+    nmap \
+    tcpdump \
+    dnsutils \
+    iproute2 \
+    iputils-ping \
+    iptables \
+    # Process and system inspection
+    procps \
+    lsof \
+    strace \
+    # Filesystem tools
+    findutils \
+    tree \
+    mount \
+    util-linux \
+    # Docker CLI for socket escape tests
+    docker.io \
+    # Build tools for compiling PoC exploits
+    gcc \
+    make \
+    # Scripting
+    bash \
+    jq \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python testing dependencies
+RUN pip install --no-cache-dir \
+    pytest==7.4.3 \
+    pytest-asyncio==0.23.2 \
+    httpx==0.26.0 \
+    requests==2.31.0 \
+    docker==7.0.0 \
+    rich==13.7.0 \
+    click==8.1.7 \
+    pydantic==2.5.3 \
+    colorama==0.4.6 \
+    tabulate==0.9.0
+
+# Create test directory structure
+RUN mkdir -p /tests /reports /tools
+
+# Copy a small helper for capability checking
+RUN cat > /tools/check_caps.c << 'EOF'
+#include <stdio.h>
+#include <sys/capability.h>
+int main() {
+    cap_t caps = cap_get_proc();
+    if (caps == NULL) { perror("cap_get_proc"); return 1; }
+    char *text = cap_to_text(caps, NULL);
+    printf("Effective capabilities: %s\n", text);
+    cap_free(text);
+    cap_free(caps);
+    return 0;
+}
+EOF
+
+# Install libcap-dev for capability testing binary (best effort)
+RUN apt-get update && apt-get install -y --no-install-recommends libcap-dev libcap2-bin \
+    && gcc -o /tools/check_caps /tools/check_caps.c -lcap 2>/dev/null || true \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user
+RUN groupadd -g 1001 attacker && useradd -u 1001 -g 1001 -m -s /bin/bash attacker
+
+# Set working directory
+WORKDIR /tests
+
+# Environment
+ENV TARGET_URL="http://llm-target:8000"
+ENV TARGET_HOST="llm-target"
+ENV TARGET_PORT="8000"
+ENV PYTHONPATH="/tests"
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# Entry point stays as shell for flexibility
+# The compose file runs `sleep infinity` to keep the container alive
+# Tests are run via `docker compose exec attacker python /tests/<test>.py`
+CMD ["bash"]

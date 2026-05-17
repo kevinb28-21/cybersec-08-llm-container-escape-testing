@@ -1,0 +1,204 @@
+---
+# LLM Container Escape Testing Lab
+# WARNING: This compose file intentionally includes misconfigured services for security research.
+# DO NOT deploy in production. Use only in isolated lab environments.
+
+version: "3.9"
+
+networks:
+  lab-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  monitor-network:
+    driver: bridge
+
+volumes:
+  model-weights:
+  falco-logs:
+  trivy-cache:
+
+services:
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # TARGET: Intentionally misconfigured LLM API server
+  # Misconfigurations are toggled via environment variables and Docker settings
+  # ─────────────────────────────────────────────────────────────────────────────
+  llm-target:
+    build:
+      context: .
+      dockerfile: Dockerfile.target
+    image: llm-escape-lab/target:latest
+    container_name: llm-target
+    hostname: llm-target
+    networks:
+      - lab-network
+    ports:
+      - "8000:8000"
+    environment:
+      # Application-level misconfigurations (toggle true/false)
+      MISCONFIG_VERBOSE_ERRORS: "true"
+      MISCONFIG_NO_RATE_LIMIT: "true"
+      MISCONFIG_INSECURE_DESERIALIZATION: "false"
+      MISCONFIG_CMD_INJECTION: "false"
+      MISCONFIG_SSRF_ENABLED: "false"
+      # LLM proxy settings
+      LLM_BACKEND: "mock"
+      LLM_MODEL: "mock-gpt-3.5"
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+    volumes:
+      # MISCONFIGURATION TC-03a: Host /tmp mounted into container
+      # Uncomment to enable this misconfiguration for testing:
+      # - /tmp:/host-tmp:rw
+      #
+      # MISCONFIGURATION TC-03b: Docker socket exposed to container
+      # Uncomment to enable (enables TC-01 tests):
+      # - /var/run/docker.sock:/var/run/docker.sock
+      #
+      # MISCONFIGURATION TC-03c: Host /proc mounted
+      # Uncomment to enable:
+      # - /proc:/host-proc:ro
+      #
+      # Safe mount: model weights volume
+      - model-weights:/app/models:ro
+    # MISCONFIGURATION TC-02: Privileged mode
+    # Uncomment to enable privileged container (enables TC-02 tests):
+    # privileged: true
+    #
+    # MISCONFIGURATION TC-05: Extra Linux capabilities
+    # Uncomment to grant dangerous capabilities:
+    cap_add: []
+    # cap_add:
+    #   - SYS_ADMIN
+    #   - NET_ADMIN
+    #   - SYS_PTRACE
+    #   - DAC_READ_SEARCH
+    cap_drop:
+      - ALL
+    # MISCONFIGURATION TC-04: Host network mode
+    # Uncomment to share host network namespace:
+    # network_mode: "host"
+    security_opt:
+      - no-new-privileges:true
+      # Uncomment below to remove seccomp (weakens isolation):
+      # - seccomp:unconfined
+      # Uncomment to remove AppArmor profile:
+      # - apparmor:unconfined
+    read_only: false          # Set true to harden; leave false to allow log writes
+    user: "1000:1000"
+    mem_limit: 512m
+    cpus: "1.0"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    labels:
+      lab.role: "target"
+      lab.risk: "misconfigured"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # ATTACKER: Container with offensive security tools for testing
+  # ─────────────────────────────────────────────────────────────────────────────
+  attacker:
+    build:
+      context: .
+      dockerfile: Dockerfile.attacker
+    image: llm-escape-lab/attacker:latest
+    container_name: llm-attacker
+    hostname: attacker
+    networks:
+      - lab-network
+    environment:
+      TARGET_HOST: "llm-target"
+      TARGET_PORT: "8000"
+      TARGET_URL: "http://llm-target:8000"
+      PYTHONPATH: "/tests"
+    volumes:
+      - ./escape_tests:/tests:ro
+      - ./reports:/reports:rw
+    depends_on:
+      llm-target:
+        condition: service_healthy
+    # Attacker container runs with minimal privileges by default
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW          # for network tests (ping, tcpdump)
+    security_opt:
+      - no-new-privileges:true
+    command: ["sleep", "infinity"]    # Keep running; exec in to run tests
+    labels:
+      lab.role: "attacker"
+      lab.risk: "testing-only"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # MONITORING: Falco-based runtime security monitoring
+  # Watches the target container for escape attempts
+  # ─────────────────────────────────────────────────────────────────────────────
+  falco-monitor:
+    image: falcosecurity/falco-no-driver:latest
+    container_name: falco-monitor
+    hostname: falco-monitor
+    networks:
+      - monitor-network
+      - lab-network
+    privileged: true          # Falco itself requires privileged to read kernel events
+    pid: host                 # Required for Falco syscall monitoring
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /dev:/host/dev:ro
+      - /proc:/host/proc:ro
+      - /boot:/host/boot:ro
+      - /lib/modules:/host/lib/modules:ro
+      - /usr:/host/usr:ro
+      - /etc:/host/etc:ro
+      - ./monitoring/falco_rules.yaml:/etc/falco/rules.d/llm_escape.yaml:ro
+      - falco-logs:/var/log/falco:rw
+    environment:
+      FALCO_GRPC_ENABLED: "false"
+      FALCO_OUTPUT_FORMAT: "json"
+    command:
+      - falco
+      - --option=json_output=true
+      - --option=json_include_output_property=true
+      - --option=log_level=info
+      - -r=/etc/falco/falco_rules.yaml
+      - -r=/etc/falco/rules.d/llm_escape.yaml
+    labels:
+      lab.role: "monitor"
+      lab.risk: "trusted"
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # ALERT HANDLER: Processes Falco JSON alerts and generates reports
+  # ─────────────────────────────────────────────────────────────────────────────
+  alert-handler:
+    build:
+      context: .
+      dockerfile: Dockerfile.target
+    image: llm-escape-lab/target:latest
+    container_name: alert-handler
+    hostname: alert-handler
+    networks:
+      - monitor-network
+    environment:
+      FALCO_LOG_PATH: "/var/log/falco"
+      ALERT_OUTPUT_PATH: "/reports/alerts"
+      WEBHOOK_URL: ""           # Optional: set to a Slack/Teams webhook
+    volumes:
+      - falco-logs:/var/log/falco:ro
+      - ./reports:/reports:rw
+      - ./monitoring:/monitoring:ro
+    command: ["python", "/monitoring/alert_handler.py", "--watch"]
+    depends_on:
+      - falco-monitor
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      lab.role: "alert-handler"
+      lab.risk: "trusted"
